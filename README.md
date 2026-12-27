@@ -1,47 +1,160 @@
 # Homelab Docker Stacks
 
-This repository serves as a centralized collection of Docker Compose stacks for managing various applications within a homelab environment. The primary goal is to provide a robust, reproducible, and easily manageable setup for disaster recovery and consistent deployment.
+Centralized collection of Docker Swarm–compatible Compose stacks for running homelab services behind a Traefik reverse proxy. Designed for reproducible deployments, structured management, and disaster recovery.
 
-## Structure
+> **Documentation index**
+> - **Stack reference**: [docs/stacks.md](docs/stacks.md) — detailed services, ports, volumes, env vars, Traefik labels, LiteLLM model catalog, helper script, and `old/` archive.
+> - **Operations & troubleshooting**: [docs/operations.md](docs/operations.md) — deployment order, env loading, validation, updates, backups, troubleshooting, and known config/security findings.
 
-The repository is organized into logical "stacks" under the `stacks/` directory. Each stack contains a `docker-compose.yml` file and associated configuration, grouping related services together.
+## Repository Layout
 
-- **`stacks/ai/`**: Services related to Artificial Intelligence, including LLM inference servers and AI chat interfaces.
-- **`stacks/documents/`**: Document management and processing services.
-- **`stacks/management/`**: Tools for Docker environment management (e.g., Portainer, Watchtower).
-- **`stacks/n8n/`**: n8n automation suite for workflow orchestration and API integrations.
-- **`stacks/proxy/`**: Traefik reverse proxy for routing and SSL termination.
-- **`stacks/recipes/`**: Recipe management and meal planning applications.
+`Makefile` auto-discovers stacks by globbing `./stacks/*`, so **only stack directories should live directly under `stacks/`** (do not place standalone files such as a `README.md` directly inside `stacks/`).
 
-The `old/` directory contains older or alternative Docker Compose configurations that are not actively used but kept for reference.
+```text
+.
+├── Makefile                        # Dynamic Swarm deploy/rm/validate targets per stacks/* dir
+├── README.md                       # Project overview, quickstart, and reference summary
+├── example.envrc                   # Example direnv environment file (DOCKER_CONTEXT + AI/base vars)
+├── .gitignore                      # Ignores .env and .envrc
+├── docs/
+│   ├── stacks.md                   # Per-stack specifications and legacy archive details
+│   └── operations.md               # Deployment, validation, maintenance, troubleshooting, audit notes
+├── stacks/                         # Active stacks (managed by Makefile)
+│   ├── ai/                         # LiteLLM proxy, Open-WebUI, config, .env.example, helper script
+│   │   ├── config/litellm-config.yml
+│   │   ├── docker-compose.yml
+│   │   ├── group_filter_llms.sh    # Queries and filters LiteLLM /v1/models output
+│   │   ├── .env.example
+│   │   └── .gitignore              # Ignores models/
+│   ├── dns/                        # AdGuard Home DNS & ad-blocking
+│   │   └── docker-compose.yml
+│   ├── documents/                  # Paperless-AI companion (Paperless-ngx stack commented out)
+│   │   └── docker-compose.yml
+│   ├── management/                 # Portainer CE, Deunhealth, Watchtower
+│   │   └── docker-compose.yml
+│   ├── n8n/                        # n8n workflow automation suite
+│   │   ├── docker-compose.yml
+│   │   ├── .env.example
+│   │   └── .gitignore              # Ignores .env
+│   ├── proxy/                      # Self-signed cert-generator init job & Traefik v3.5
+│   │   └── docker-compose.yml
+│   └── recipes/                    # Mealie v3.0.2 recipe & meal planner
+│       ├── docker-compose.yml
+│       └── .gitignore              # Ignores assets/
+└── old/                            # Legacy reference archive (ignored by Makefile)
+    ├── compose/                    # Earlier combined Portainer/Registry/Consul/Pi-hole compose
+    │   ├── docker-compose.yml
+    │   └── .gitignore              # Ignores data/
+    └── task-management/            # Earlier bind-mounted Portainer/Registry compose
+        ├── docker-compose.yml
+        └── .gitignore              # Ignores data/
+```
 
-## Key Technologies
+## Architecture & Key Technologies
 
-- **Docker Swarm**: For container orchestration and service management.
-- **Docker Compose**: For defining multi-container applications (used with `docker stack deploy`).
-- **Traefik**: Used as a reverse proxy for all web-facing services. It handles routing requests to the correct container and manages SSL certificates (self-signed for `.localhost` domains or Let's Encrypt for public domains).
-  - The `BASE_HOSTNAME` environment variable can be used to customize the base domain for services. If not set, services will default to `*.localhost`.
+- **Docker Swarm (`docker stack deploy`)**: All active stacks target Swarm mode via `Makefile`. Persistent core data uses named Docker volumes.
+- **Traefik v3.5 (`stacks/proxy`)**: Single ingress on host ports `80/tcp` and `443/tcp` (`mode: host`), with `--providers.docker.exposedbydefault=false`, `--providers.docker=true`, and `--providers.swarm=true`.
+- **Shared overlay network (`proxy_proxy`)**: Defined by `stacks/proxy` as `networks.proxy` (Swarm prefixes it to `proxy_proxy`). Five other stacks (`ai`, `dns`, `management`, `n8n`, `recipes`) attach to `proxy_proxy` as an `external: true` network.
+- **TLS termination**: Let's Encrypt ACME (`leresolver`) is currently **commented out** in `stacks/proxy/docker-compose.yml`. Service routers still reference `tls.certresolver=leresolver`, so Traefik serves the self-signed wildcard certificate generated by `cert-generator` (`CN=*.warpcode.co.uk`, valid 3650 days) from the `certs` volume via `/certs/dynamic.yml`.
+- **Custom base domain**: `BASE_HOSTNAME` controls Traefik `Host()` rules across stacks and defaults to `localhost` when unset.
 
-## Services and Default URLs (when `BASE_HOSTNAME` is `localhost`)
+## Active Services Summary
 
-Here's a list of the main services and their default access URLs:
+Default URLs assume `BASE_HOSTNAME=localhost`. See [docs/stacks.md](docs/stacks.md) for full details on volumes, labels, commented-out services, and caveats.
 
-- **Portainer**: `https://portainer.localhost`
-- **AdGuard Home**: `https://dns.localhost`
-- **LiteLLM**: `http://litellm.ai.localhost` (HTTPS commented out in config)
-- **Open-WebUI**: `https://ai.localhost`
-- **n8n**: `https://n8n.localhost`
-- **Watchtower**: `https://watchtower.localhost`
-- **Traefik Dashboard**: `https://proxy.localhost`
-- **Mealie (Recipes)**: `https://recipes.localhost`
+| Stack | Service | Image | URL / Published Ports | Persistence | Security / Hardening |
+|---|---|---|---|---|---|
+| [`ai`](docs/stacks.md#ai) | `litellm` | `ghcr.io/berriai/litellm:main-stable` | `http://litellm.ai.localhost` *(HTTP only)* | Swarm config `litellm-config` | Default key fallback `sk-1234`; no `no-new-privileges` |
+| [`ai`](docs/stacks.md#ai) | `open-webui` | `ghcr.io/open-webui/open-webui:main-slim` | `https://ai.localhost` | `openwebui_data` volume | `restart_policy: none`; no `no-new-privileges` |
+| [`dns`](docs/stacks.md#dns) | `adguardhome` | `adguard/adguardhome:latest` | `https://dns.localhost`; host `53/tcp`, `53/udp`, `3000/tcp` | `adguard_work`, `adguard_config` | `no-new-privileges:true`, `cap_add: NET_BIND_SERVICE` |
+| [`documents`](docs/stacks.md#documents) | `paperless-ai` | `clusterzx/paperless-ai` | Host `3000:3000` *(no Traefik route)* | None active *(ephemeral)* | No `no-new-privileges`; port `3000` conflicts with `adguardhome` |
+| [`management`](docs/stacks.md#management) | `portainer` | `portainer/portainer-ce:latest` | `https://portainer.localhost` | `portainer_data` volume | `no-new-privileges:true`; Docker socket mounted |
+| [`management`](docs/stacks.md#management) | `deunhealth` | `qmcgaw/deunhealth` | None (`network_mode: "none"`, `127.0.0.1:9999`) | None | Docker socket mounted; no `no-new-privileges` |
+| [`management`](docs/stacks.md#management) | `watchtower` | `containrrr/watchtower` | `https://watchtower.localhost` *(metrics API)* | None | Docker socket mounted; default token `CHANGEME`; no `no-new-privileges` |
+| [`n8n`](docs/stacks.md#n8n) | `n8n` | `docker.n8n.io/n8nio/n8n:latest` | `https://n8n.localhost` | `n8n_data` volume | `N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true`; no `no-new-privileges` |
+| [`proxy`](docs/stacks.md#proxy) | `cert-generator` | `alpine:latest` | None *(one-shot init job)* | `certs` volume | `no-new-privileges:true`, `cap_add: SYS_ADMIN, NET_ADMIN` |
+| [`proxy`](docs/stacks.md#proxy) | `reverse-proxy` | `traefik:v3.5` | `https://proxy.localhost`; host `80/tcp`, `443/tcp` | `certs` volume (`:ro`) | `no-new-privileges:true`; `--api.insecure=true`; Docker socket mounted |
+| [`recipes`](docs/stacks.md#recipes) | `mealie` | `ghcr.io/mealie-recipes/mealie:v3.0.2` | `https://recipes.localhost` | `mealie-data` volume | `ALLOW_SIGNUP=false`, `1000M` mem limit, UID/GID `1000`; no `no-new-privileges` |
 
-## Dependencies
+> **Portability & security note**: Several active stacks (`dns`, `management`, `proxy`, `n8n`, `documents`) have operational or hardening caveats (e.g., port `3000` collision, Docker socket exposure, `WATCHTOWER_SCHEDULE=0 * * * * *`, hardcoded URL in `open-webui`, `unless-stopped` in `n8n`, and a commented-out token literal in `stacks/documents/docker-compose.yml`). Review [Known Issues & Audit Findings](docs/operations.md#known-issues--audit-findings) before deploying to production.
 
-- **Docker**: The core dependency for running all services.
-- **Keepass database**: Recommended for securely managing secrets and credentials.
+## Prerequisites
+
+- **Docker Engine** with **Docker Swarm** initialized (`docker swarm init`) and the **Docker Compose** plugin (`docker compose`, used by `make validate`).
+- **GNU Make** for running lifecycle targets.
+- **direnv** *(recommended)* for loading `.envrc` (including `DOCKER_CONTEXT` for remote Swarm hosts).
+- **Secrets manager** *(recommended, e.g., KeePass)* to store API keys and tokens — never commit `.env` or `.envrc` (both are gitignored).
+- **`bash`, `curl`, and `jq`** if using [`stacks/ai/group_filter_llms.sh`](stacks/ai/group_filter_llms.sh).
+
+## Environment Configuration
+
+Copy [`example.envrc`](example.envrc) to `.envrc`, populate values from your secrets manager, and run `direnv allow`:
+
+```bash
+cp example.envrc .envrc
+# Edit .envrc with your DOCKER_CONTEXT, BASE_HOSTNAME, and API keys
+direnv allow
+```
+
+> **Important (`docker stack deploy` does not auto-load `.env`)**: Unlike `docker compose up`, `docker stack deploy` only reads variables already exported in the calling shell environment. Use `.envrc` / `direnv` or export variables manually (`set -a && source .env && set +a`) before running `make deploy`.
+
+### Complete Environment Variable Reference
+
+| Variable | Used By | Default | In `example.envrc` | Purpose |
+|---|---|---|---|---|
+| `DOCKER_CONTEXT` | Docker CLI | Active context | Yes (`remote-docker`) | Target Docker Swarm host context |
+| `BASE_HOSTNAME` | `ai`, `dns`, `management`, `n8n`, `proxy`, `recipes` | `localhost` | Yes (`localhost`) | Base domain for Traefik `Host()` rules, `n8n`, and `mealie` |
+| `LITELLM_MASTER_KEY` | `ai` (`litellm`, `open-webui`) | `sk-1234` | Yes *(empty)* | LiteLLM bearer key & Open-WebUI API key; override in real deployments |
+| `GEMINI_API_KEY` | `ai` (`litellm`) | *(unset)* | Yes *(empty)* | Google Gemini API key (`gemini-2.5-pro`, `gemini-2.5-flash`) |
+| `GITHUB_API_KEY` | `ai` (`litellm`) | *(unset)* | Yes *(empty)* | GitHub Models API key (`llama-4-maverick-17b-instruct`, `deepseek-v3`) |
+| `GROQ_API_KEY` | `ai` (`litellm`) | *(unset)* | Yes *(empty)* | Groq API key (`gpt-oss-20b`, `gpt-oss-120b`, `llama-4-maverick-17b-instruct`) |
+| `OPENAI_API_KEY` | `ai` (`litellm`) | *(unset)* | Yes *(empty)* | OpenAI API key (`o3-mini`) |
+| `OPENROUTER_API_KEY` | `ai` (`litellm`) | *(unset)* | Yes *(empty)* | OpenRouter API key (`qwen3-coder`, `gpt-oss-20b`, `llama-4-maverick-17b-instruct`) |
+| `PAPERLESS_API_TOKEN` | `documents` (`paperless-ai`) | *(unset)* | No | API token for external Paperless-ngx instance |
+| `PAPERLESS_API_USER` | `documents` (`paperless-ai`) | `warpcode` | No | Paperless-ngx API username |
+| `WATCHTOWER_API_TOKEN` | `management` (`watchtower`) | `CHANGEME` | No | Bearer token for Watchtower HTTP metrics API (`WATCHTOWER_HTTP_API_TOKEN`) |
+| `GENERIC_TIMEZONE` | `n8n` (`n8n`) | `Europe/London` | No *(in `stacks/n8n/.env.example`)* | Sets both `GENERIC_TIMEZONE` and `TZ` inside `n8n` |
+
+Stack-specific templates also exist at [`stacks/ai/.env.example`](stacks/ai/.env.example) and [`stacks/n8n/.env.example`](stacks/n8n/.env.example).
+
+## Makefile Reference
+
+[`Makefile`](Makefile) dynamically discovers `<stack>` names from `./stacks/*`: `ai`, `dns`, `documents`, `management`, `n8n`, `proxy`, `recipes`.
+
+| Target | Per-Stack Target | Underlying Command | Notes |
+|---|---|---|---|
+| `deploy` *(default target)* | `deploy-<stack>` | `docker stack deploy -c stacks/<stack>/docker-compose.yml <stack>` | Runs alphabetically (`ai` before `proxy` — see [first-time deploy order](docs/operations.md#first-time-deployment-order)) |
+| `stop` | `stop-<stack>` | `docker stack rm <stack>` | Removes stack services and stack-owned networks; preserves named volumes |
+| `restart` | `restart-<stack>` | `docker stack deploy -c stacks/<stack>/docker-compose.yml <stack>` | Identical to `deploy-<stack>`; does not force-restart unchanged tasks |
+| `down` | `down-<stack>` | `docker stack rm <stack>` | Alias of `stop` / `stop-<stack>` |
+| `validate` | `validate-<stack>` | `docker compose -f stacks/<stack>/docker-compose.yml config -q` | Non-destructive syntax check; does not deploy or require Swarm |
+
+> **Caution**: `deploy` is the first target in `Makefile`, so running bare `make` deploys **all** stacks. Always specify a target explicitly (e.g., `make validate` or `make deploy-proxy`). Note also that only the per-stack targets (`deploy-<stack>`, etc.) are declared `.PHONY`; the aggregate targets (`deploy`, `stop`, `restart`, `down`, `validate`) are not.
+
+## Quickstart
+
+```bash
+# 1. Configure environment
+cp example.envrc .envrc && $EDITOR .envrc && direnv allow
+
+# 2. Validate all Compose files (non-destructive)
+make validate
+
+# 3. Deploy proxy FIRST so the external proxy_proxy overlay network exists
+make deploy-proxy
+
+# 4. Deploy remaining stacks (example: selective deploy to avoid port 3000 conflict)
+make deploy-management deploy-dns deploy-ai deploy-n8n deploy-recipes
+```
+
+For full deployment, update, backup, helper-script, and troubleshooting procedures, see [docs/operations.md](docs/operations.md).
+
+## Legacy Archive (`old/`)
+
+The `old/` directory keeps two superseded Compose files for historical reference (`old/compose/docker-compose.yml` and `old/task-management/docker-compose.yml`). They are not managed by `Makefile`, contain outdated services (such as Pi-hole, Consul, and Registry v2), and currently fail YAML parsing due to indentation errors. See [docs/stacks.md#legacy-archive-old](docs/stacks.md#legacy-archive-old) for details.
 
 ## Goals
 
-- **Disaster Recovery**: Enable quick and reliable rebuilding of the entire homelab application stack.
-- **Management**: Provide a structured and manageable way to deploy, update, and maintain applications.
-- **Consistency**: Ensure consistent environments across deployments.
+- **Disaster Recovery**: Rebuild the homelab application stack consistently from declarative Compose definitions and named volume backups.
+- **Structured Management**: Group related services into independently deployable Swarm stacks behind a shared Traefik ingress.
+- **Consistency**: Standardize deployment, validation, and routing conventions across environments via `Makefile` and `BASE_HOSTNAME`.
